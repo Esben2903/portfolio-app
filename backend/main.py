@@ -1,3 +1,9 @@
+
+import os
+from dotenv import load_dotenv
+
+load_dotenv()  # liest die .env-Datei (muss vor dem Import von auth stehen)
+
 from fastapi import FastAPI, HTTPException, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, text
@@ -13,25 +19,25 @@ app = FastAPI()
 
 from fastapi.middleware.cors import CORSMiddleware
 
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
-
 )
 
 # -----------------------
 # DATABASE
-import os
+DATABASE_URL = os.environ["DATABASE_URL"].strip()  # kein Standardwert mit Passwort
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql+psycopg2://postgres:project26@localhost:5432/data").strip()
-
-print(f"DATABASE_URL: {DATABASE_URL}")
-print(f"TEST_VAR: {os.environ.get('TEST_VAR', 'NOT FOUND')}")
-
-engine = create_engine(DATABASE_URL)
+engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 
 SessionLocal = sessionmaker(
     autocommit=False,
@@ -43,13 +49,20 @@ SessionLocal = sessionmaker(
 # -----------------------
 def get_current_user(token: str = Depends(oauth2_scheme)):
     payload = decode_token(token)
-    if not payload:
+    try:
+        return {"id": int(payload["sub"]), "username": payload["username"]}
+    except (TypeError, KeyError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
-    return {"id": int(payload["sub"]), "username": payload["username"]}
 
 # -----------------------
 # MODELS
 # -----------------------
+class RegisterRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=50)
+    password: str = Field(..., min_length=8, max_length=72)  # bcrypt liest max. 72 Bytes
+    invite_code: str = Field(..., min_length=1, max_length=100)
+
+
 class TradeCreate(BaseModel):
     trade_type: Literal["BUY", "SELL"]
     ticker: str = Field(..., min_length=1)
@@ -83,16 +96,10 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
 
 
 @app.post("/auth/register")
-def register(username: str, password: str, invite_code: str):
+def register(data: RegisterRequest):
     db = SessionLocal()
     try:
-        valid = db.execute(
-            text("SELECT code FROM invite_codes WHERE code = :code"),
-            {"code": invite_code}
-        ).fetchone()
-
-        if not valid:
-            raise HTTPException(status_code=400, detail="Invalid invite code")
+        username = data.username.strip()
 
         existing = db.execute(
             text("SELECT id FROM users WHERE username = :username"),
@@ -102,17 +109,25 @@ def register(username: str, password: str, invite_code: str):
         if existing:
             raise HTTPException(status_code=400, detail="Username already taken")
 
-        hashed = hash_password(password)
+        # Code atomar verbrauchen: gelingt nur einmal pro Code
+        used = db.execute(
+            text("DELETE FROM invite_codes WHERE code = :code RETURNING code"),
+            {"code": data.invite_code}
+        ).fetchone()
+
+        if not used:
+            raise HTTPException(status_code=400, detail="Invalid invite code")
+
         db.execute(
             text("INSERT INTO users (username, hashed_password) VALUES (:username, :hashed_password)"),
-            {"username": username, "hashed_password": hashed}
+            {"username": username, "hashed_password": hash_password(data.password)}
         )
-        db.commit()
+        db.commit()  # Code löschen und Nutzer anlegen passieren zusammen oder gar nicht
         return {"message": f"User '{username}' created"}
 
     finally:
         db.close()
-    
+
 
 # -----------------------
 # STOCKS

@@ -9,3 +9,4 @@ pandas
 bcrypt==4.0.1
 cryptography
 yfinance
+python-dotenv
