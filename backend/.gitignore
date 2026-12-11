@@ -16,3 +16,10 @@ dist/
 
 # macOS
 .DS_Store
+
+# Additional secrets
+*.pem
+*.key
+
+# Test/cache files
+.pytest_cache/
